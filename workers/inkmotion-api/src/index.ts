@@ -1,4 +1,4 @@
-﻿export interface Env {
+export interface Env {
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
@@ -95,7 +95,9 @@ async function supabaseRest<T = unknown>(
   const baseUrl = cleanBaseUrl(env.SUPABASE_URL);
   const headers = new Headers(init.headers);
   headers.set("apikey", env.SUPABASE_SERVICE_ROLE_KEY);
-  headers.set("Authorization", `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`);
+  if (!env.SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
+    headers.set("Authorization", `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`);
+  }
   if (!headers.has("Content-Type") && init.body) {
     headers.set("Content-Type", "application/json");
   }

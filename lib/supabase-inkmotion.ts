@@ -1,4 +1,4 @@
-﻿export function getSupabaseAdminConfig() {
+export function getSupabaseAdminConfig() {
   const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim().replace(/\/+$/, "");
   const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   return {
@@ -24,7 +24,9 @@ export async function supabaseAdminRest<T = unknown>(
 
   const headers = new Headers(init.headers);
   headers.set("apikey", serviceKey);
-  headers.set("Authorization", `Bearer ${serviceKey}`);
+  if (!serviceKey.startsWith("sb_secret_")) {
+    headers.set("Authorization", `Bearer ${serviceKey}`);
+  }
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
