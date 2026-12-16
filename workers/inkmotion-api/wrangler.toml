@@ -1,0 +1,17 @@
+﻿name = "inkmotion-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Uncomment and set your zone once Cloudflare DNS for api.primadix.online is connected:
+# routes = [
+#   { pattern = "api.primadix.online/*", custom_domain = true }
+# ]
+
+[triggers]
+crons = ["0 0 */3 * *"]
+
+[vars]
+ENVIRONMENT = "production"
+DEFAULT_WELCOME_CREDITS = "100"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+MAX_TOKENS_CAP = "10000"

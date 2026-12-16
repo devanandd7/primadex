@@ -1,11 +1,11 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { 
   Plus, LayoutGrid, Package, Settings, LogOut, 
   ChevronRight, BarChart3, Users, Globe, ExternalLink,
-  Edit2, Trash2, Eye, Video,
+  Edit2, Trash2, Eye, Video, Sparkles,
   Search, Filter, MoreHorizontal
 } from "lucide-react";
 import Navbar from "@/components/ui/Navbar";
@@ -89,6 +89,21 @@ export default function AdminDashboard() {
                 </div>
                 <h3 className="text-xl font-bold mb-1">Primadex Assets</h3>
                 <p className="text-xs text-white/50 leading-relaxed">Manage products, AI analysis, and asset listings.</p>
+              </div>
+            </div>
+          </Link>
+
+          <Link href="/admin/inkmotion" className="group">
+            <div className="p-6 bg-sky-500/10 border border-sky-500/20 rounded-[32px] hover:bg-sky-500/20 transition-all relative overflow-hidden h-full">
+              <div className="absolute top-0 right-0 p-6 opacity-10 group-hover:scale-110 transition-transform text-sky-400">
+                <Sparkles size={80} />
+              </div>
+              <div className="relative z-10">
+                <div className="w-12 h-12 bg-sky-500 rounded-2xl flex items-center justify-center mb-4 shadow-lg shadow-sky-500/20">
+                  <Sparkles size={24} className="text-white" />
+                </div>
+                <h3 className="text-xl font-bold mb-1">InkMotion Admin</h3>
+                <p className="text-xs text-white/50 leading-relaxed">Monitor Supabase users, credits, DeepSeek AI logs, subscriptions, and MongoDB app telemetry.</p>
               </div>
             </div>
           </Link>
@@ -209,7 +224,7 @@ export default function AdminDashboard() {
                         </span>
                       </td>
                       <td className="px-8 py-6">
-                        <div className="font-bold">{product.type === "free" ? "Free" : `₹${product.price}`}</div>
+                        <div className="font-bold">{product.type === "free" ? "Free" : `â‚¹${product.price}`}</div>
                         <div className="text-[10px] text-white/40 uppercase font-bold">{product.type}</div>
                       </td>
                       <td className="px-8 py-6">
@@ -243,3 +258,4 @@ export default function AdminDashboard() {
     </div>
   );
 }
+
