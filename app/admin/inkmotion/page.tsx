@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
@@ -7,10 +7,12 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
-  Coins,
+  Clock,
   Cpu,
   CreditCard,
   Database,
+  KeyRound,
+  Plus,
   RefreshCw,
   Save,
   Search,
@@ -18,13 +20,23 @@ import {
   Settings,
   Smartphone,
   Sparkles,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
 import Navbar from "@/components/ui/Navbar";
 import Footer from "@/components/ui/Footer";
 
-type TabId = "users" | "ai" | "ledger" | "telemetry" | "config";
+type TabId = "users" | "ai" | "ledger" | "apikeys" | "telemetry" | "config";
+
+interface PlanItem {
+  id: string;
+  name: string;
+  display_duration: string;
+  price_inr: number;
+  seconds: number;
+  badge: string;
+}
 
 interface OverviewData {
   status: {
@@ -35,13 +47,14 @@ interface OverviewData {
   supabase: {
     totalUsers: number;
     activeProSubscribers: number;
-    totalCreditsBalance: number;
-    totalCreditsSpent: number;
+    totalSecondsBalance: number;
+    totalSecondsSpent: number;
     totalAiRequests: number;
     successfulAiRequests: number;
     failedAiRequests: number;
     totalTokens: number;
     totalEstimatedCostUsd: number;
+    activeApiKeyName: string | null;
     error: string | null;
   };
   mongo: {
@@ -60,21 +73,17 @@ interface InkUserRow {
   id: string;
   email?: string | null;
   full_name?: string | null;
-  avatar_url?: string | null;
   auth_provider?: string | null;
   device_model?: string | null;
-  android_version?: string | null;
   app_version_name?: string | null;
   last_login_at?: string | null;
-  created_at?: string | null;
   wallet?: {
-    credits_balance: number;
-    reserved_credits: number;
-    lifetime_granted: number;
-    lifetime_spent: number;
+    seconds_balance: number;
+    reserved_seconds: number;
+    lifetime_seconds_granted: number;
+    lifetime_seconds_spent: number;
     plan_tier: string;
     subscription_status: string;
-    subscription_expires_at?: string | null;
   } | null;
   ai_stats?: { requests: number; tokens: number };
 }
@@ -86,11 +95,13 @@ interface AiLogRow {
   model: string;
   action_type: string;
   duration_preset?: string | null;
+  video_seconds?: number;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
   estimated_cost_usd: number;
-  credits_charged: number;
+  seconds_charged: number;
+  is_admin_bypass?: boolean;
   latency_ms: number;
   status: string;
   error_message?: string | null;
@@ -101,8 +112,8 @@ interface AiLogRow {
 interface LedgerRow {
   id: string;
   user_id: string;
-  delta: number;
-  balance_after: number;
+  delta_seconds: number;
+  balance_after_seconds: number;
   tx_type: string;
   description?: string | null;
   created_at: string;
@@ -115,10 +126,19 @@ interface SubscriptionRow {
   product_id: string;
   store: string;
   status: string;
-  purchased_at?: string | null;
   expires_at?: string | null;
-  updated_at: string;
   user?: { email?: string | null; full_name?: string | null } | null;
+}
+
+interface ApiKeyRow {
+  id: string;
+  name: string;
+  provider: string;
+  masked_key: string;
+  is_active: boolean;
+  created_by: string | null;
+  last_used_at: string | null;
+  created_at: string;
 }
 
 interface MongoTelemetryDoc {
@@ -127,42 +147,31 @@ interface MongoTelemetryDoc {
   syncedAtMs?: number;
   identity?: {
     installId?: string;
-    clerkUserId?: string;
     clerkUserEmail?: string;
     clerkFullName?: string;
-    authMethod?: string;
   };
   device?: {
     deviceModel?: string;
     androidVersion?: string;
     appVersionName?: string;
-    appVersionCode?: number;
   };
   sessionMetrics?: {
     sessionCount?: number;
-    totalOpenDurationMs?: number;
     avgSessionDurationMs?: number;
   };
   environment?: {
     avgBatteryPercent?: number;
     avgBrightnessPercent?: number;
-    latestLocation?: { timezone?: string; locale?: string; status?: string };
+    latestLocation?: { timezone?: string; locale?: string };
   };
   storageAndPermissions?: {
     fileSavingStats?: {
       exportAttempts?: number;
       exportSuccesses?: number;
-      exportFailures?: number;
-      savingSuccessRatePercent?: number;
-      avgExportDurationMs?: number;
     };
   };
   appWorkingStats?: {
     videosGenerated?: number;
-    chatReplies?: number;
-    demosLoaded?: number;
-    retriesCount?: number;
-    avgGenerationLatencyMs?: number;
   };
   activityLogs?: Array<{ timestampMs: number; action: string; details: string }>;
   errorAndCrashLogs?: Array<{
@@ -175,15 +184,26 @@ interface MongoTelemetryDoc {
 }
 
 function fmtDate(val?: string | number | null): string {
-  if (!val) return "â€”";
+  if (!val) return "—";
   const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return "â€”";
+  if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleString("en-IN", {
     day: "2-digit",
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function fmtSecondsAsMin(totalSec?: number | null): string {
+  const s = Math.max(0, Number(totalSec || 0));
+  if (s === 0) return "0m";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return rem > 0 ? `${h}h ${m}m ${rem}s` : `${h}h ${m}m`;
+  if (m > 0) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+  return `${rem}s`;
 }
 
 export default function InkMotionAdminPage() {
@@ -197,6 +217,12 @@ export default function InkMotionAdminPage() {
   const [aiLogs, setAiLogs] = useState<AiLogRow[]>([]);
   const [ledger, setLedger] = useState<LedgerRow[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRow[]>([]);
+  const [apiKeys, setApiKeys] = useState<ApiKeyRow[]>([]);
+
+  const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyValue, setNewKeyValue] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyMsg, setKeyMsg] = useState<string | null>(null);
 
   const [telemetry, setTelemetry] = useState<MongoTelemetryDoc[]>([]);
   const [telemetryQuery, setTelemetryQuery] = useState("");
@@ -204,16 +230,39 @@ export default function InkMotionAdminPage() {
   const [selectedTelemetry, setSelectedTelemetry] = useState<MongoTelemetryDoc | null>(null);
 
   const [pricingCfg, setPricingCfg] = useState({
-    welcome_bonus_credits: 100,
-    reserve_story_credits: 15,
-    reserve_chat_credits: 3,
-    credits_per_1k_tokens: 2,
+    welcome_bonus_seconds: 0,
+    min_video_charge_seconds: 60,
+    chat_charge_seconds: 15,
     deepseek_enabled: true,
-    pro_monthly_credits: 1500,
-    pro_monthly_product_id: "inkmotion_pro_monthly",
-    pack_10m_credits: 600,
-    pack_10m_product_id: "credits_pack_10m",
+    admin_emails: ["primadex.online@gmail.com"],
+    plans: [
+      {
+        id: "inkmotion_pack_15m",
+        name: "Starter 15 Min",
+        display_duration: "15 Minutes",
+        price_inr: 49,
+        seconds: 900,
+        badge: "STARTER",
+      },
+      {
+        id: "inkmotion_pack_35m",
+        name: "Creator 35 Min",
+        display_duration: "35 Minutes",
+        price_inr: 99,
+        seconds: 2100,
+        badge: "POPULAR",
+      },
+      {
+        id: "inkmotion_pack_60m",
+        name: "Pro 1 Hour",
+        display_duration: "1 Hour",
+        price_inr: 149,
+        seconds: 3600,
+        badge: "BEST VALUE",
+      },
+    ] as PlanItem[],
   });
+  const [adminEmailsText, setAdminEmailsText] = useState("primadex.online@gmail.com");
   const [releaseCfg, setReleaseCfg] = useState({
     min_version_code: 1,
     latest_version_name: "1.0",
@@ -225,19 +274,20 @@ export default function InkMotionAdminPage() {
   const [configMsg, setConfigMsg] = useState<string | null>(null);
 
   const [creditModalUser, setCreditModalUser] = useState<InkUserRow | null>(null);
-  const [creditDelta, setCreditDelta] = useState("100");
-  const [creditReason, setCreditReason] = useState("Admin promotional bonus");
-  const [creditPlanTier, setCreditPlanTier] = useState("");
-  const [creditSubStatus, setCreditSubStatus] = useState("");
+  const [secondsDelta, setSecondsDelta] = useState("900");
+  const [creditReason, setCreditReason] = useState("Starter 15 Min pack granted by Admin");
+  const [creditPlanTier, setCreditPlanTier] = useState("inkmotion_pack_15m");
+  const [creditSubStatus, setCreditSubStatus] = useState("active");
   const [adjustingCredits, setAdjustingCredits] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ovRes, uRes, aiRes, telRes, cfgRes] = await Promise.all([
+      const [ovRes, uRes, aiRes, keyRes, telRes, cfgRes] = await Promise.all([
         fetch("/api/admin/inkmotion/overview"),
         fetch(`/api/admin/inkmotion/users?q=${encodeURIComponent(userQuery)}`),
         fetch("/api/admin/inkmotion/ai-logs"),
+        fetch("/api/admin/inkmotion/api-keys"),
         fetch(
           `/api/admin/inkmotion/telemetry?q=${encodeURIComponent(telemetryQuery)}&month=${encodeURIComponent(telemetryMonth)}`
         ),
@@ -255,13 +305,22 @@ export default function InkMotionAdminPage() {
         setLedger(aiData.ledger || []);
         setSubscriptions(aiData.subscriptions || []);
       }
+      if (keyRes.ok) {
+        const kData = await keyRes.json();
+        setApiKeys(kData.keys || []);
+      }
       if (telRes.ok) {
         const tData = await telRes.json();
         setTelemetry(tData.logs || []);
       }
       if (cfgRes.ok) {
         const cData = await cfgRes.json();
-        if (cData.config?.pricing) setPricingCfg((p) => ({ ...p, ...cData.config.pricing }));
+        if (cData.config?.pricing) {
+          setPricingCfg((p) => ({ ...p, ...cData.config.pricing }));
+          if (Array.isArray(cData.config.pricing.admin_emails)) {
+            setAdminEmailsText(cData.config.pricing.admin_emails.join(", "));
+          }
+        }
         if (cData.config?.app_release) setReleaseCfg((r) => ({ ...r, ...cData.config.app_release }));
       }
     } catch (err) {
@@ -275,7 +334,7 @@ export default function InkMotionAdminPage() {
     loadAll();
   }, [loadAll]);
 
-  const handleAdjustCredits = async (e: React.FormEvent) => {
+  const handleAdjustSeconds = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!creditModalUser) return;
     setAdjustingCredits(true);
@@ -285,7 +344,7 @@ export default function InkMotionAdminPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: creditModalUser.id,
-          amount: Number(creditDelta) || 0,
+          seconds: Number(secondsDelta) || 0,
           description: creditReason,
           planTier: creditPlanTier || null,
           subscriptionStatus: creditSubStatus || null,
@@ -300,15 +359,66 @@ export default function InkMotionAdminPage() {
     }
   };
 
+  const handleAddApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newKeyName.trim() || !newKeyValue.trim()) return;
+    setKeyBusy(true);
+    setKeyMsg(null);
+    try {
+      const res = await fetch("/api/admin/inkmotion/api-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "create",
+          name: newKeyName.trim(),
+          apiKey: newKeyValue.trim(),
+          activate: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setKeyMsg(data.error || "Failed adding key");
+      } else {
+        setNewKeyName("");
+        setNewKeyValue("");
+        setKeyMsg("DeepSeek API key saved and activated live!");
+        await loadAll();
+      }
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleKeyAction = async (action: "activate" | "delete", id: string) => {
+    setKeyBusy(true);
+    try {
+      await fetch("/api/admin/inkmotion/api-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, id }),
+      });
+      await loadAll();
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
   const handleSaveConfig = async () => {
     setSavingConfig(true);
     setConfigMsg(null);
+    const parsedAdmins = adminEmailsText
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
     try {
       await Promise.all([
         fetch("/api/admin/inkmotion/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: "pricing", value: pricingCfg }),
+          body: JSON.stringify({
+            key: "pricing",
+            value: { ...pricingCfg, admin_emails: parsedAdmins },
+          }),
         }),
         fetch("/api/admin/inkmotion/config", {
           method: "POST",
@@ -316,7 +426,7 @@ export default function InkMotionAdminPage() {
           body: JSON.stringify({ key: "app_release", value: releaseCfg }),
         }),
       ]);
-      setConfigMsg("Configuration saved to Supabase.");
+      setConfigMsg("Pricing plans, rules & app config saved to Supabase.");
       await loadAll();
     } catch {
       setConfigMsg("Failed saving configuration.");
@@ -345,7 +455,7 @@ export default function InkMotionAdminPage() {
               InkMotion <span className="text-sky-400 italic font-serif">Command Center</span>
             </h1>
             <p className="text-sm text-white/50 mt-1">
-              Supabase user accounts, wallets, DeepSeek proxy usage, subscriptions, and MongoDB Atlas app logs.
+              Seconds-based Pro plans, dynamic DeepSeek API keys, Supabase accounts & MongoDB Atlas app logs.
             </p>
           </div>
 
@@ -368,8 +478,7 @@ export default function InkMotionAdminPage() {
             }`}
           >
             <Database size={14} />
-            Supabase (Auth, Wallets, AI):{" "}
-            {overview?.status.supabaseConfigured ? "Connected" : "Needs ENV Setup"}
+            Supabase: {overview?.status.supabaseConfigured ? "Connected" : "Needs ENV"}
           </div>
           <div
             className={`px-3.5 py-2 rounded-xl border text-xs flex items-center gap-2 ${
@@ -379,18 +488,23 @@ export default function InkMotionAdminPage() {
             }`}
           >
             <Activity size={14} />
-            MongoDB Atlas (Monthly App Logs):{" "}
-            {overview?.status.mongoConfigured ? "Connected" : "Needs INKMOTION_MONGODB_URL"}
+            MongoDB Logs: {overview?.status.mongoConfigured ? "Connected" : "Needs URL"}
+          </div>
+          <div className="px-3.5 py-2 rounded-xl border border-white/10 bg-white/5 text-xs text-white/70 flex items-center gap-2">
+            <KeyRound size={14} className="text-amber-400" />
+            Active DeepSeek Key:{" "}
+            <span className="font-mono text-white">
+              {overview?.supabase.activeApiKeyName || "Cloudflare ENV"}
+            </span>
           </div>
           <div className="px-3.5 py-2 rounded-xl border border-white/10 bg-white/5 text-xs text-white/70 flex items-center gap-2">
             <Server size={14} className="text-sky-400" />
-            Worker Proxy:{" "}
-            <span className="font-mono text-white">
-              {overview?.status.workerUrl || "https://inkmotion-api.primadex-online.workers.dev"}
-            </span>
+            Worker:{" "}
+            <span className="font-mono text-white">{overview?.status.workerUrl}</span>
           </div>
         </div>
 
+        {/* KPI Cards */}
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-8">
           <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10">
             <div className="flex items-center justify-between text-white/50 text-xs mb-2">
@@ -405,14 +519,14 @@ export default function InkMotionAdminPage() {
 
           <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10">
             <div className="flex items-center justify-between text-white/50 text-xs mb-2">
-              <span>Credits Held</span>
-              <Coins size={15} className="text-amber-400" />
+              <span>Video Quota Held</span>
+              <Clock size={15} className="text-amber-400" />
             </div>
             <div className="text-2xl font-bold">
-              {(overview?.supabase.totalCreditsBalance ?? 0).toLocaleString()}
+              {fmtSecondsAsMin(overview?.supabase.totalSecondsBalance)}
             </div>
-            <div className="text-[11px] text-white/40 mt-1">
-              {(overview?.supabase.totalCreditsSpent ?? 0).toLocaleString()} spent
+            <div className="text-[11px] text-white/40 mt-1 font-mono">
+              {overview?.supabase.totalSecondsBalance ?? 0}s ({fmtSecondsAsMin(overview?.supabase.totalSecondsSpent)} used)
             </div>
           </div>
 
@@ -447,7 +561,7 @@ export default function InkMotionAdminPage() {
             </div>
             <div className="text-2xl font-bold">{overview?.mongo.uniqueInstalls ?? 0}</div>
             <div className="text-[11px] text-white/40 mt-1">
-              {overview?.mongo.totalSessions ?? 0} sessions â€¢ {overview?.mongo.totalVideosGenerated ?? 0} videos
+              {overview?.mongo.totalSessions ?? 0} sessions • {overview?.mongo.totalVideosGenerated ?? 0} videos
             </div>
           </div>
 
@@ -465,14 +579,16 @@ export default function InkMotionAdminPage() {
           </div>
         </div>
 
+        {/* Navigation Tabs */}
         <div className="flex flex-wrap gap-2 border-b border-white/10 pb-4 mb-6">
           {(
             [
-              { id: "users", label: "Users & Wallets", icon: Users },
+              { id: "users", label: "Users & Quotas", icon: Users },
+              { id: "apikeys", label: "DeepSeek API Keys", icon: KeyRound },
               { id: "ai", label: "DeepSeek & AI Logs", icon: Cpu },
               { id: "ledger", label: "Subscriptions & Ledger", icon: CreditCard },
               { id: "telemetry", label: "App Logs (MongoDB)", icon: Activity },
-              { id: "config", label: "Config & Setup", icon: Settings },
+              { id: "config", label: "Plans & Rules", icon: Settings },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -494,6 +610,7 @@ export default function InkMotionAdminPage() {
           })}
         </div>
 
+        {/* TAB 1: USERS & QUOTAS */}
         {tab === "users" && (
           <section className="space-y-4">
             <div className="flex flex-col sm:flex-row gap-3 justify-between">
@@ -518,7 +635,7 @@ export default function InkMotionAdminPage() {
                     <th className="p-4">User</th>
                     <th className="p-4">Provider</th>
                     <th className="p-4">Plan</th>
-                    <th className="p-4">Credits</th>
+                    <th className="p-4">Video Time Left</th>
                     <th className="p-4">AI Calls</th>
                     <th className="p-4">Device</th>
                     <th className="p-4">Last Login</th>
@@ -529,65 +646,77 @@ export default function InkMotionAdminPage() {
                   {users.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="p-8 text-center text-white/40">
-                        {overview?.status.supabaseConfigured
-                          ? "No signed-up users found yet."
-                          : "Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env to view Supabase users."}
+                        No signed-up users found yet (make sure SQL schema is applied in Supabase).
                       </td>
                     </tr>
                   ) : (
-                    users.map((u) => (
-                      <tr key={u.id} className="hover:bg-white/[0.03]">
-                        <td className="p-4">
-                          <div className="font-semibold text-white">{u.full_name || "InkMotion User"}</div>
-                          <div className="text-white/50">{u.email || u.id}</div>
-                        </td>
-                        <td className="p-4">
-                          <span className="px-2 py-1 rounded-lg bg-white/5 border border-white/10 uppercase text-[10px]">
-                            {u.auth_provider || "email"}
-                          </span>
-                        </td>
-                        <td className="p-4">
-                          <span
-                            className={`px-2 py-1 rounded-lg text-[10px] font-semibold uppercase ${
-                              u.wallet?.plan_tier === "pro_monthly"
-                                ? "bg-emerald-500/20 text-emerald-300"
-                                : "bg-white/10 text-white/70"
-                            }`}
-                          >
-                            {u.wallet?.plan_tier || "free"} ({u.wallet?.subscription_status || "inactive"})
-                          </span>
-                        </td>
-                        <td className="p-4 font-mono">
-                          <span className="text-amber-300 font-bold">
-                            {u.wallet?.credits_balance ?? 0}
-                          </span>
-                          <span className="text-white/40 ml-1">
-                            (spent {u.wallet?.lifetime_spent ?? 0})
-                          </span>
-                        </td>
-                        <td className="p-4 font-mono">
-                          {u.ai_stats?.requests ?? 0} ({(u.ai_stats?.tokens ?? 0).toLocaleString()} tok)
-                        </td>
-                        <td className="p-4 text-white/60">
-                          {u.device_model || "â€”"} {u.app_version_name ? `v${u.app_version_name}` : ""}
-                        </td>
-                        <td className="p-4 text-white/60">{fmtDate(u.last_login_at)}</td>
-                        <td className="p-4 text-right">
-                          <button
-                            onClick={() => {
-                              setCreditModalUser(u);
-                              setCreditDelta("100");
-                              setCreditReason("Admin promotional bonus");
-                              setCreditPlanTier(u.wallet?.plan_tier || "");
-                              setCreditSubStatus(u.wallet?.subscription_status || "");
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold"
-                          >
-                            Manage
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                    users.map((u) => {
+                      const isAdminEmail = pricingCfg.admin_emails.some(
+                        (e) => e.toLowerCase() === (u.email || "").toLowerCase()
+                      );
+                      return (
+                        <tr key={u.id} className="hover:bg-white/[0.03]">
+                          <td className="p-4">
+                            <div className="font-semibold text-white flex items-center gap-2">
+                              {u.full_name || "InkMotion User"}
+                              {isAdminEmail && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">
+                                  ADMIN ∞
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-white/50">{u.email || u.id}</div>
+                          </td>
+                          <td className="p-4">
+                            <span className="px-2 py-1 rounded-lg bg-white/5 border border-white/10 uppercase text-[10px]">
+                              {u.auth_provider || "email"}
+                            </span>
+                          </td>
+                          <td className="p-4">
+                            <span
+                              className={`px-2 py-1 rounded-lg text-[10px] font-semibold uppercase ${
+                                (u.wallet?.seconds_balance ?? 0) > 0
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-white/10 text-white/70"
+                              }`}
+                            >
+                              {u.wallet?.plan_tier || "free"} ({u.wallet?.subscription_status || "inactive"})
+                            </span>
+                          </td>
+                          <td className="p-4 font-mono">
+                            <span className="text-amber-300 font-bold">
+                              {isAdminEmail ? "Unlimited" : fmtSecondsAsMin(u.wallet?.seconds_balance)}
+                            </span>
+                            {!isAdminEmail && (
+                              <span className="text-white/40 ml-1">
+                                ({u.wallet?.seconds_balance ?? 0}s)
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-4 font-mono">
+                            {u.ai_stats?.requests ?? 0} ({(u.ai_stats?.tokens ?? 0).toLocaleString()} tok)
+                          </td>
+                          <td className="p-4 text-white/60">
+                            {u.device_model || "—"} {u.app_version_name ? `v${u.app_version_name}` : ""}
+                          </td>
+                          <td className="p-4 text-white/60">{fmtDate(u.last_login_at)}</td>
+                          <td className="p-4 text-right">
+                            <button
+                              onClick={() => {
+                                setCreditModalUser(u);
+                                setSecondsDelta("900");
+                                setCreditReason("Starter 15 Min pack granted by Admin");
+                                setCreditPlanTier("inkmotion_pack_15m");
+                                setCreditSubStatus("active");
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold"
+                            >
+                              Manage
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -595,6 +724,126 @@ export default function InkMotionAdminPage() {
           </section>
         )}
 
+        {/* TAB 2: DEEPSEEK API KEYS */}
+        {tab === "apikeys" && (
+          <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form
+              onSubmit={handleAddApiKey}
+              className="p-6 rounded-3xl bg-white/[0.03] border border-white/10 space-y-4 h-fit"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-300 flex items-center justify-center">
+                  <Plus size={18} />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold">Add Your DeepSeek API Key</h3>
+                  <p className="text-xs text-white/50">
+                    Create a key in your DeepSeek account, give it a name, and activate it live without redeploying.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <label className="block space-y-1.5">
+                  <span className="text-white/60">Key Name</span>
+                  <input
+                    value={newKeyName}
+                    onChange={(e) => setNewKeyName(e.target.value)}
+                    placeholder="e.g. InkMotion Prod Key Dec-2026"
+                    required
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/15 focus:outline-none focus:border-sky-400"
+                  />
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-white/60">DeepSeek API Key (sk-...)</span>
+                  <input
+                    type="password"
+                    value={newKeyValue}
+                    onChange={(e) => setNewKeyValue(e.target.value)}
+                    placeholder="sk-..."
+                    required
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/15 font-mono focus:outline-none focus:border-sky-400"
+                  />
+                </label>
+              </div>
+
+              {keyMsg && (
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
+                  <CheckCircle2 size={14} /> {keyMsg}
+                </div>
+              )}
+
+              <button
+                disabled={keyBusy}
+                className="w-full py-3 rounded-2xl bg-sky-600 hover:bg-sky-500 font-bold text-sm flex items-center justify-center gap-2"
+              >
+                <KeyRound size={16} /> {keyBusy ? "Saving..." : "Save & Activate Key"}
+              </button>
+            </form>
+
+            <div className="p-6 rounded-3xl bg-white/[0.03] border border-white/10 space-y-4">
+              <h3 className="text-lg font-bold">Configured DeepSeek Keys ({apiKeys.length})</h3>
+              <p className="text-xs text-white/50">
+                The Cloudflare Worker reads the active key from Supabase on every request. If none is marked active, it falls back to the Worker&apos;s ENV secret.
+              </p>
+
+              <div className="space-y-3">
+                {apiKeys.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-black/30 border border-white/5 text-center text-xs text-white/40">
+                    No database keys added yet (currently using Cloudflare ENV fallback).
+                  </div>
+                ) : (
+                  apiKeys.map((k) => (
+                    <div
+                      key={k.id}
+                      className={`p-4 rounded-2xl border flex items-center justify-between gap-4 ${
+                        k.is_active
+                          ? "bg-emerald-500/10 border-emerald-500/30"
+                          : "bg-black/30 border-white/10"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-sm flex items-center gap-2">
+                          {k.name}
+                          {k.is_active && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                              ACTIVE LIVE
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-xs text-white/50 mt-0.5">{k.masked_key}</div>
+                        <div className="text-[11px] text-white/40 mt-1">
+                          Added {fmtDate(k.created_at)} • Last used: {fmtDate(k.last_used_at)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!k.is_active && (
+                          <button
+                            onClick={() => handleKeyAction("activate", k.id)}
+                            disabled={keyBusy}
+                            className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-xs font-semibold"
+                          >
+                            Use This
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleKeyAction("delete", k.id)}
+                          disabled={keyBusy}
+                          className="p-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300"
+                          title="Delete key"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* TAB 3: AI & DEEPSEEK LOGS */}
         {tab === "ai" && (
           <section className="overflow-x-auto rounded-2xl border border-white/10 bg-white/[0.02]">
             <table className="w-full text-left text-xs">
@@ -603,9 +852,9 @@ export default function InkMotionAdminPage() {
                   <th className="p-4">Time</th>
                   <th className="p-4">User</th>
                   <th className="p-4">Model / Action</th>
-                  <th className="p-4">Tokens (In / Out)</th>
+                  <th className="p-4">Tokens</th>
                   <th className="p-4">USD Cost</th>
-                  <th className="p-4">Credits</th>
+                  <th className="p-4">Charged</th>
                   <th className="p-4">Latency</th>
                   <th className="p-4">Status</th>
                 </tr>
@@ -625,7 +874,7 @@ export default function InkMotionAdminPage() {
                       <td className="p-4">
                         <div className="font-mono text-sky-300">{row.model}</div>
                         <div className="text-white/40">
-                          {row.action_type} {row.duration_preset ? `â€¢ ${row.duration_preset}` : ""}
+                          {row.action_type} {row.duration_preset ? `• ${row.duration_preset}` : ""}
                         </div>
                       </td>
                       <td className="p-4 font-mono">
@@ -634,7 +883,9 @@ export default function InkMotionAdminPage() {
                       <td className="p-4 font-mono text-emerald-300">
                         ${Number(row.estimated_cost_usd || 0).toFixed(5)}
                       </td>
-                      <td className="p-4 font-mono text-amber-300">{row.credits_charged}</td>
+                      <td className="p-4 font-mono text-amber-300">
+                        {row.is_admin_bypass ? "Admin (0s)" : `${row.seconds_charged}s`}
+                      </td>
                       <td className="p-4 font-mono">{row.latency_ms} ms</td>
                       <td className="p-4">
                         <span
@@ -648,11 +899,6 @@ export default function InkMotionAdminPage() {
                         >
                           {row.status}
                         </span>
-                        {row.error_message && (
-                          <div className="text-[10px] text-rose-300 mt-1 max-w-xs truncate">
-                            {row.error_message}
-                          </div>
-                        )}
                       </td>
                     </tr>
                   ))
@@ -662,6 +908,7 @@ export default function InkMotionAdminPage() {
           </section>
         )}
 
+        {/* TAB 4: SUBSCRIPTIONS & LEDGER */}
         {tab === "ledger" && (
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="rounded-2xl border border-white/10 bg-white/[0.02] overflow-hidden">
@@ -679,7 +926,7 @@ export default function InkMotionAdminPage() {
                       <div>
                         <div className="font-semibold">{s.user?.email || s.user_id}</div>
                         <div className="text-white/50 font-mono">
-                          {s.product_id} â€¢ {s.store}
+                          {s.product_id} • {s.store}
                         </div>
                         <div className="text-white/40 mt-0.5">Expires: {fmtDate(s.expires_at)}</div>
                       </div>
@@ -694,29 +941,31 @@ export default function InkMotionAdminPage() {
 
             <div className="rounded-2xl border border-white/10 bg-white/[0.02] overflow-hidden">
               <div className="p-4 border-b border-white/10 font-semibold text-sm">
-                Credit Ledger Audit Trail ({ledger.length})
+                Seconds Quota Ledger ({ledger.length})
               </div>
               <div className="divide-y divide-white/5 max-h-[540px] overflow-y-auto">
                 {ledger.length === 0 ? (
                   <div className="p-8 text-center text-xs text-white/40">
-                    No credit transactions yet.
+                    No quota transactions yet.
                   </div>
                 ) : (
                   ledger.map((l) => (
                     <div key={l.id} className="p-4 text-xs flex justify-between items-center gap-4">
                       <div>
                         <div className="font-semibold">
-                          {l.user?.email || l.user_id.slice(0, 8)} â€¢{" "}
+                          {l.user?.email || l.user_id.slice(0, 8)} •{" "}
                           <span className="font-mono text-white/60">{l.tx_type}</span>
                         </div>
-                        <div className="text-white/50">{l.description || "â€”"}</div>
+                        <div className="text-white/50">{l.description || "—"}</div>
                         <div className="text-white/30 mt-0.5">{fmtDate(l.created_at)}</div>
                       </div>
                       <div className="text-right font-mono">
-                        <div className={l.delta >= 0 ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
-                          {l.delta >= 0 ? `+${l.delta}` : l.delta}
+                        <div className={l.delta_seconds >= 0 ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
+                          {l.delta_seconds >= 0 ? `+${l.delta_seconds}s` : `${l.delta_seconds}s`}
                         </div>
-                        <div className="text-white/40 text-[10px]">Bal: {l.balance_after}</div>
+                        <div className="text-white/40 text-[10px]">
+                          Bal: {fmtSecondsAsMin(l.balance_after_seconds)}
+                        </div>
                       </div>
                     </div>
                   ))
@@ -726,6 +975,7 @@ export default function InkMotionAdminPage() {
           </section>
         )}
 
+        {/* TAB 5: MONGODB ATLAS TELEMETRY */}
         {tab === "telemetry" && (
           <section className="space-y-4">
             <div className="flex flex-col sm:flex-row gap-3">
@@ -764,9 +1014,7 @@ export default function InkMotionAdminPage() {
                   {telemetry.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="p-8 text-center text-white/40">
-                        {overview?.status.mongoConfigured
-                          ? "No monthly_logs found in MongoDB Atlas."
-                          : "Add INKMOTION_MONGODB_URL to .env.local to view MongoDB Atlas app logs."}
+                        No monthly_logs found in MongoDB Atlas yet.
                       </td>
                     </tr>
                   ) : (
@@ -777,7 +1025,7 @@ export default function InkMotionAdminPage() {
                       return (
                         <tr key={doc._id} className="hover:bg-white/[0.03]">
                           <td className="p-4">
-                            <div className="font-mono font-bold text-sky-300">{doc.monthKey || "â€”"}</div>
+                            <div className="font-mono font-bold text-sky-300">{doc.monthKey || "—"}</div>
                             <div className="text-white/40">{fmtDate(doc.syncedAtMs)}</div>
                           </td>
                           <td className="p-4">
@@ -789,9 +1037,9 @@ export default function InkMotionAdminPage() {
                             </div>
                           </td>
                           <td className="p-4">
-                            <div>{doc.device?.deviceModel || "â€”"}</div>
+                            <div>{doc.device?.deviceModel || "—"}</div>
                             <div className="text-white/40">
-                              {doc.device?.androidVersion} â€¢ v{doc.device?.appVersionName}
+                              {doc.device?.androidVersion} • v{doc.device?.appVersionName}
                             </div>
                           </td>
                           <td className="p-4 font-mono">
@@ -838,83 +1086,96 @@ export default function InkMotionAdminPage() {
           </section>
         )}
 
+        {/* TAB 6: PLANS & RULES */}
         {tab === "config" && (
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="p-6 rounded-3xl bg-white/[0.03] border border-white/10 space-y-5">
-              <h3 className="text-lg font-bold">Supabase Remote Pricing & Credits</h3>
+              <h3 className="text-lg font-bold">Plans, Quota Rules & Admin Bypass</h3>
               <div className="grid grid-cols-2 gap-4 text-xs">
                 <label className="space-y-1.5">
-                  <span className="text-white/60">Welcome Bonus Credits</span>
+                  <span className="text-white/60">Min Video Charge (Seconds)</span>
                   <input
                     type="number"
-                    value={pricingCfg.welcome_bonus_credits}
+                    value={pricingCfg.min_video_charge_seconds}
                     onChange={(e) =>
-                      setPricingCfg({ ...pricingCfg, welcome_bonus_credits: Number(e.target.value) })
+                      setPricingCfg({ ...pricingCfg, min_video_charge_seconds: Number(e.target.value) })
                     }
                     className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
                   />
                 </label>
                 <label className="space-y-1.5">
-                  <span className="text-white/60">Reserve / Story</span>
+                  <span className="text-white/60">Chat Charge (Seconds)</span>
                   <input
                     type="number"
-                    value={pricingCfg.reserve_story_credits}
+                    value={pricingCfg.chat_charge_seconds}
                     onChange={(e) =>
-                      setPricingCfg({ ...pricingCfg, reserve_story_credits: Number(e.target.value) })
+                      setPricingCfg({ ...pricingCfg, chat_charge_seconds: Number(e.target.value) })
                     }
                     className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
                   />
                 </label>
-                <label className="space-y-1.5">
-                  <span className="text-white/60">Reserve / Chat</span>
+                <label className="space-y-1.5 col-span-2">
+                  <span className="text-white/60">Full Unlimited Access Admin Emails (comma-separated)</span>
                   <input
-                    type="number"
-                    value={pricingCfg.reserve_chat_credits}
-                    onChange={(e) =>
-                      setPricingCfg({ ...pricingCfg, reserve_chat_credits: Number(e.target.value) })
-                    }
-                    className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
+                    value={adminEmailsText}
+                    onChange={(e) => setAdminEmailsText(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10 font-mono"
                   />
                 </label>
-                <label className="space-y-1.5">
-                  <span className="text-white/60">Credits / 1k Tokens</span>
-                  <input
-                    type="number"
-                    value={pricingCfg.credits_per_1k_tokens}
-                    onChange={(e) =>
-                      setPricingCfg({ ...pricingCfg, credits_per_1k_tokens: Number(e.target.value) })
-                    }
-                    className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
-                  />
-                </label>
-                <label className="space-y-1.5">
-                  <span className="text-white/60">Pro Monthly Credits</span>
-                  <input
-                    type="number"
-                    value={pricingCfg.pro_monthly_credits}
-                    onChange={(e) =>
-                      setPricingCfg({ ...pricingCfg, pro_monthly_credits: Number(e.target.value) })
-                    }
-                    className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
-                  />
-                </label>
-                <label className="space-y-1.5">
-                  <span className="text-white/60">10M Pack Credits</span>
-                  <input
-                    type="number"
-                    value={pricingCfg.pack_10m_credits}
-                    onChange={(e) =>
-                      setPricingCfg({ ...pricingCfg, pack_10m_credits: Number(e.target.value) })
-                    }
-                    className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
-                  />
-                </label>
+              </div>
+
+              <div className="space-y-3">
+                <div className="text-xs font-bold uppercase text-white/50">
+                  Subscription Packs (Display: Min/Hr • Backend: Seconds)
+                </div>
+                {pricingCfg.plans.map((plan, idx) => (
+                  <div
+                    key={plan.id}
+                    className="grid grid-cols-4 gap-2 p-3 rounded-xl bg-black/30 border border-white/10 text-xs"
+                  >
+                    <input
+                      value={plan.display_duration}
+                      onChange={(e) => {
+                        const next = [...pricingCfg.plans];
+                        next[idx] = { ...plan, display_duration: e.target.value };
+                        setPricingCfg({ ...pricingCfg, plans: next });
+                      }}
+                      placeholder="15 Minutes"
+                      className="px-2.5 py-2 rounded-lg bg-black/50 border border-white/10"
+                    />
+                    <input
+                      type="number"
+                      value={plan.price_inr}
+                      onChange={(e) => {
+                        const next = [...pricingCfg.plans];
+                        next[idx] = { ...plan, price_inr: Number(e.target.value) };
+                        setPricingCfg({ ...pricingCfg, plans: next });
+                      }}
+                      placeholder="₹ Price"
+                      className="px-2.5 py-2 rounded-lg bg-black/50 border border-white/10"
+                    />
+                    <input
+                      type="number"
+                      value={plan.seconds}
+                      onChange={(e) => {
+                        const next = [...pricingCfg.plans];
+                        next[idx] = { ...plan, seconds: Number(e.target.value) };
+                        setPricingCfg({ ...pricingCfg, plans: next });
+                      }}
+                      placeholder="Seconds"
+                      className="px-2.5 py-2 rounded-lg bg-black/50 border border-white/10 font-mono"
+                    />
+                    <div className="self-center text-[11px] font-mono text-white/50 truncate">
+                      {plan.id}
+                    </div>
+                  </div>
+                ))}
               </div>
 
               <label className="flex items-center justify-between p-4 rounded-2xl bg-black/30 border border-white/10 cursor-pointer">
                 <div>
                   <div className="text-sm font-semibold">Cloud DeepSeek Enabled</div>
-                  <div className="text-xs text-white/50">Kill switch for inkmotion-api.primadex-online.workers.dev DeepSeek proxy</div>
+                  <div className="text-xs text-white/50">Global toggle for Worker DeepSeek proxy</div>
                 </div>
                 <input
                   type="checkbox"
@@ -925,35 +1186,6 @@ export default function InkMotionAdminPage() {
                   className="w-5 h-5 accent-sky-500"
                 />
               </label>
-
-              <div className="pt-2 border-t border-white/10 space-y-3 text-xs">
-                <div className="font-semibold text-sm">App Release Controls</div>
-                <div className="grid grid-cols-2 gap-3">
-                  <input
-                    type="number"
-                    value={releaseCfg.min_version_code}
-                    onChange={(e) =>
-                      setReleaseCfg({ ...releaseCfg, min_version_code: Number(e.target.value) })
-                    }
-                    placeholder="Min Version Code"
-                    className="px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
-                  />
-                  <input
-                    value={releaseCfg.latest_version_name}
-                    onChange={(e) =>
-                      setReleaseCfg({ ...releaseCfg, latest_version_name: e.target.value })
-                    }
-                    placeholder="Latest Version Name"
-                    className="px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
-                  />
-                </div>
-                <input
-                  value={releaseCfg.notice}
-                  onChange={(e) => setReleaseCfg({ ...releaseCfg, notice: e.target.value })}
-                  placeholder="Optional maintenance or promo banner text..."
-                  className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10"
-                />
-              </div>
 
               {configMsg && (
                 <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
@@ -966,43 +1198,41 @@ export default function InkMotionAdminPage() {
                 disabled={savingConfig}
                 className="w-full py-3 rounded-2xl bg-sky-600 hover:bg-sky-500 font-bold text-sm flex items-center justify-center gap-2 transition-all"
               >
-                <Save size={16} /> {savingConfig ? "Saving..." : "Save InkMotion Config"}
+                <Save size={16} /> {savingConfig ? "Saving..." : "Save Plans & Rules"}
               </button>
             </div>
 
             <div className="p-6 rounded-3xl bg-white/[0.03] border border-white/10 space-y-4 text-xs leading-relaxed text-white/70">
-              <h3 className="text-lg font-bold text-white">Phase 1 Architecture Checklist</h3>
+              <h3 className="text-lg font-bold text-white">Model & Billing Rules Summary</h3>
               <p>
-                1. Run <code className="text-sky-300">supabase/inkmotion_schema.sql</code> in your Supabase SQL Editor (Mumbai region) and enable Google OAuth provider in Supabase Authentication.
+                • <strong className="text-white">Gemma 4 E2B (Offline):</strong> Always 100% Free & Unlimited (0s deducted).
               </p>
               <p>
-                2. Add these environment variables to Primadex Website (<code className="text-sky-300">.env.local</code> / Vercel):
-              </p>
-              <pre className="p-3 rounded-xl bg-black/60 border border-white/10 text-[11px] overflow-x-auto text-emerald-300">
-{`SUPABASE_URL=https://YOUR_PROJECT.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=eyJ...
-INKMOTION_MONGODB_URL=mongodb+srv://...
-INKMOTION_WORKER_URL=https://inkmotion-api.primadex-online.workers.dev`}
-              </pre>
-              <p>
-                3. Deploy the Cloudflare Worker from <code className="text-sky-300">workers/inkmotion-api</code> with <code className="text-sky-300">wrangler secret put DEEPSEEK_API_KEY</code> and bind custom domain <code className="text-sky-300">inkmotion-api.primadex-online.workers.dev</code>.
+                • <strong className="text-white">DeepSeek Flash (Cloud):</strong> Requires an active video seconds pack (₹49 / 15m = 900s, ₹99 / 35m = 2,100s, ₹149 / 1hr = 3,600s).
               </p>
               <p>
-                4. Keep <code className="text-sky-300">MONGODB_CLUSTER_INKMOTION_LOG_URL</code> in the Android app&apos;s <code className="text-sky-300">.env</code> for monthly telemetry logs, and add <code className="text-sky-300">SUPABASE_URL</code>, <code className="text-sky-300">SUPABASE_ANON_KEY</code>, and <code className="text-sky-300">INKMOTION_API_BASE_URL</code>.
+                • <strong className="text-white">Minimum 60s Rule:</strong> Every DeepSeek video generation (including retries & edits) deducts at least <code className="text-sky-300">60 seconds</code> so 30s Shorts cannot drain system prompt tokens.
+              </p>
+              <p>
+                • <strong className="text-white">Admin Full Access:</strong> Emails in <code className="text-sky-300">admin_emails</code> (currently <code className="text-amber-300">{adminEmailsText}</code>) bypass quota deduction with unlimited DeepSeek access.
+              </p>
+              <p>
+                • <strong className="text-white">Dynamic DeepSeek Keys:</strong> Add & activate your own DeepSeek keys anytime in the <strong className="text-white">DeepSeek API Keys</strong> tab—no Worker redeploy needed.
               </p>
             </div>
           </section>
         )}
       </main>
 
+      {/* Seconds / Plan Management Modal */}
       {creditModalUser && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <form
-            onSubmit={handleAdjustCredits}
+            onSubmit={handleAdjustSeconds}
             className="w-full max-w-md p-6 rounded-3xl bg-[#0e1015] border border-white/15 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold">Manage User Wallet</h3>
+              <h3 className="text-lg font-bold">Manage Video Seconds</h3>
               <button type="button" onClick={() => setCreditModalUser(null)} className="text-white/50 hover:text-white">
                 <X size={18} />
               </button>
@@ -1010,19 +1240,42 @@ INKMOTION_WORKER_URL=https://inkmotion-api.primadex-online.workers.dev`}
             <div className="text-xs text-white/60">
               {creditModalUser.full_name || "User"} ({creditModalUser.email || creditModalUser.id})
               <br />
-              Current Balance:{" "}
+              Current Quota:{" "}
               <span className="text-amber-300 font-bold">
-                {creditModalUser.wallet?.credits_balance ?? 0} credits
+                {fmtSecondsAsMin(creditModalUser.wallet?.seconds_balance)} ({creditModalUser.wallet?.seconds_balance ?? 0}s)
               </span>
             </div>
+
+            <div className="grid grid-cols-3 gap-2 text-xs">
+              {[
+                { label: "+15m (₹49)", sec: "900", tier: "inkmotion_pack_15m" },
+                { label: "+35m (₹99)", sec: "2100", tier: "inkmotion_pack_35m" },
+                { label: "+1 Hr (₹149)", sec: "3600", tier: "inkmotion_pack_60m" },
+              ].map((preset) => (
+                <button
+                  key={preset.tier}
+                  type="button"
+                  onClick={() => {
+                    setSecondsDelta(preset.sec);
+                    setCreditPlanTier(preset.tier);
+                    setCreditSubStatus("active");
+                    setCreditReason(`Admin granted ${preset.label}`);
+                  }}
+                  className="py-2 px-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 font-semibold"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
             <div className="space-y-3 text-xs">
               <label className="block space-y-1">
-                <span className="text-white/60">Credits Delta (+ to grant, - to deduct)</span>
+                <span className="text-white/60">Seconds Delta (+ to grant, - to deduct)</span>
                 <input
                   type="number"
-                  value={creditDelta}
-                  onChange={(e) => setCreditDelta(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl bg-black/50 border border-white/15"
+                  value={secondsDelta}
+                  onChange={(e) => setSecondsDelta(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-black/50 border border-white/15 font-mono"
                 />
               </label>
               <label className="block space-y-1">
@@ -1043,8 +1296,9 @@ INKMOTION_WORKER_URL=https://inkmotion-api.primadex-online.workers.dev`}
                   >
                     <option value="">Keep current</option>
                     <option value="free">free</option>
-                    <option value="pro_monthly">pro_monthly</option>
-                    <option value="credit_pack">credit_pack</option>
+                    <option value="inkmotion_pack_15m">inkmotion_pack_15m</option>
+                    <option value="inkmotion_pack_35m">inkmotion_pack_35m</option>
+                    <option value="inkmotion_pack_60m">inkmotion_pack_60m</option>
                   </select>
                 </label>
                 <label className="block space-y-1">
@@ -1073,6 +1327,7 @@ INKMOTION_WORKER_URL=https://inkmotion-api.primadex-online.workers.dev`}
         </div>
       )}
 
+      {/* Telemetry Inspector Modal */}
       {selectedTelemetry && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-2xl max-h-[85vh] overflow-y-auto p-6 rounded-3xl bg-[#0e1015] border border-white/15 space-y-4">
@@ -1095,10 +1350,10 @@ INKMOTION_WORKER_URL=https://inkmotion-api.primadex-online.workers.dev`}
               <div className="p-3 rounded-xl bg-white/5">
                 <div className="text-white/40">Locale / Timezone</div>
                 <div className="font-semibold mt-0.5">
-                  {selectedTelemetry.environment?.latestLocation?.timezone || "â€”"}
+                  {selectedTelemetry.environment?.latestLocation?.timezone || "—"}
                 </div>
                 <div className="text-white/60">
-                  {selectedTelemetry.environment?.latestLocation?.locale || "â€”"}
+                  {selectedTelemetry.environment?.latestLocation?.locale || "—"}
                 </div>
               </div>
             </div>
@@ -1154,4 +1409,3 @@ INKMOTION_WORKER_URL=https://inkmotion-api.primadex-online.workers.dev`}
     </div>
   );
 }
-

@@ -1,12 +1,14 @@
+/// <reference types="@cloudflare/workers-types" />
+
 export interface Env {
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
-  DEEPSEEK_API_KEY: string;
+  DEEPSEEK_API_KEY?: string;
   REVENUECAT_WEBHOOK_AUTH?: string;
   DEEPSEEK_BASE_URL?: string;
   DEEPSEEK_MODEL_OVERRIDE?: string;
-  DEFAULT_WELCOME_CREDITS?: string;
+  DEFAULT_WELCOME_SECONDS?: string;
   MAX_TOKENS_CAP?: string;
 }
 
@@ -23,28 +25,56 @@ interface SupabaseAuthUser {
   };
 }
 
+export interface PlanOption {
+  id: string;
+  name: string;
+  display_duration: string;
+  price_inr: number;
+  seconds: number;
+  badge: string;
+}
+
 interface PricingConfig {
-  welcome_bonus_credits: number;
-  reserve_story_credits: number;
-  reserve_chat_credits: number;
-  credits_per_1k_tokens: number;
+  welcome_bonus_seconds: number;
+  min_video_charge_seconds: number;
+  chat_charge_seconds: number;
   deepseek_enabled: boolean;
-  pro_monthly_credits: number;
-  pro_monthly_product_id: string;
-  pack_10m_credits: number;
-  pack_10m_product_id: string;
+  admin_emails: string[];
+  plans: PlanOption[];
 }
 
 const DEFAULT_PRICING: PricingConfig = {
-  welcome_bonus_credits: 100,
-  reserve_story_credits: 15,
-  reserve_chat_credits: 3,
-  credits_per_1k_tokens: 2,
+  welcome_bonus_seconds: 0,
+  min_video_charge_seconds: 60,
+  chat_charge_seconds: 15,
   deepseek_enabled: true,
-  pro_monthly_credits: 1500,
-  pro_monthly_product_id: "inkmotion_pro_monthly",
-  pack_10m_credits: 600,
-  pack_10m_product_id: "credits_pack_10m",
+  admin_emails: ["primadex.online@gmail.com"],
+  plans: [
+    {
+      id: "inkmotion_pack_15m",
+      name: "Starter 15 Min",
+      display_duration: "15 Minutes",
+      price_inr: 49,
+      seconds: 900,
+      badge: "STARTER",
+    },
+    {
+      id: "inkmotion_pack_35m",
+      name: "Creator 35 Min",
+      display_duration: "35 Minutes",
+      price_inr: 99,
+      seconds: 2100,
+      badge: "POPULAR",
+    },
+    {
+      id: "inkmotion_pack_60m",
+      name: "Pro 1 Hour",
+      display_duration: "1 Hour",
+      price_inr: 149,
+      seconds: 3600,
+      badge: "BEST VALUE",
+    },
+  ],
 };
 
 const CORS_HEADERS: Record<string, string> = {
@@ -134,7 +164,13 @@ async function getPricingConfig(env: Env): Promise<PricingConfig> {
     "inkmotion_app_config?key=eq.pricing&select=key,value"
   );
   if (res.ok && Array.isArray(res.data) && res.data[0]?.value) {
-    return { ...DEFAULT_PRICING, ...res.data[0].value };
+    const val = res.data[0].value;
+    return {
+      ...DEFAULT_PRICING,
+      ...val,
+      admin_emails: Array.isArray(val.admin_emails) ? val.admin_emails : DEFAULT_PRICING.admin_emails,
+      plans: Array.isArray(val.plans) && val.plans.length > 0 ? val.plans : DEFAULT_PRICING.plans,
+    };
   }
   return DEFAULT_PRICING;
 }
@@ -148,6 +184,40 @@ async function getAppReleaseConfig(env: Env): Promise<Record<string, unknown>> {
     return res.data[0].value;
   }
   return {};
+}
+
+function isAdminUser(user: SupabaseAuthUser, pricing: PricingConfig): boolean {
+  const email = (user.email || "").trim().toLowerCase();
+  if (!email) return false;
+  return pricing.admin_emails.some((e) => e.trim().toLowerCase() === email);
+}
+
+async function resolveActiveDeepSeekKey(env: Env): Promise<{ key: string; keyId: string | null }> {
+  const res = await supabaseRest<Array<{ id: string; api_key: string }>>(
+    env,
+    "inkmotion_api_keys?provider=eq.deepseek&is_active=eq.true&order=created_at.desc&limit=1&select=id,api_key"
+  );
+  if (res.ok && Array.isArray(res.data) && res.data[0]?.api_key) {
+    return { key: res.data[0].api_key.trim(), keyId: res.data[0].id };
+  }
+  return { key: (env.DEEPSEEK_API_KEY || "").trim(), keyId: null };
+}
+
+function parseVideoSeconds(preset: string | null, explicitSeconds: unknown): number {
+  if (typeof explicitSeconds === "number" && Number.isFinite(explicitSeconds) && explicitSeconds > 0) {
+    return Math.round(explicitSeconds);
+  }
+  if (!preset) return 60;
+  const p = preset.trim().toLowerCase();
+  if (p.endsWith("s")) {
+    const n = Number(p.slice(0, -1));
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 60;
+  }
+  if (p.endsWith("m")) {
+    const n = Number(p.slice(0, -1));
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 60) : 60;
+  }
+  return 60;
 }
 
 async function ensureUserProfileAndWallet(
@@ -201,7 +271,6 @@ async function ensureUserProfileAndWallet(
     }
   );
 
-  // Ensure wallet exists (if user was created before trigger was installed)
   const walletCheck = await supabaseRest<Array<Record<string, unknown>>>(
     env,
     `user_wallets?user_id=eq.${encodeURIComponent(user.id)}&select=*`
@@ -210,14 +279,26 @@ async function ensureUserProfileAndWallet(
   let wallet = Array.isArray(walletCheck.data) ? walletCheck.data[0] : null;
   if (!wallet) {
     const pricing = await getPricingConfig(env);
-    const welcome = Number(env.DEFAULT_WELCOME_CREDITS ?? pricing.welcome_bonus_credits ?? 100);
-    await supabaseRpc(env, "grant_credits", {
-      p_user_id: user.id,
-      p_amount: welcome,
-      p_tx_type: "signup_bonus",
-      p_reference_id: `signup_${user.id}`,
-      p_description: "Welcome bonus credits on InkMotion sign-up",
-    });
+    const welcome = Number(env.DEFAULT_WELCOME_SECONDS ?? pricing.welcome_bonus_seconds ?? 0);
+    if (welcome > 0) {
+      await supabaseRpc(env, "grant_seconds", {
+        p_user_id: user.id,
+        p_seconds: welcome,
+        p_tx_type: "signup_bonus",
+        p_reference_id: `signup_${user.id}`,
+        p_description: "Welcome bonus seconds on InkMotion sign-up",
+      });
+    } else {
+      await supabaseRest(env, "user_wallets?on_conflict=user_id", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates" },
+        body: JSON.stringify({
+          user_id: user.id,
+          seconds_balance: 0,
+          revenuecat_app_user_id: user.id,
+        }),
+      });
+    }
     const refreshed = await supabaseRest<Array<Record<string, unknown>>>(
       env,
       `user_wallets?user_id=eq.${encodeURIComponent(user.id)}&select=*`
@@ -236,13 +317,18 @@ async function handleUserSync(req: Request, env: Env): Promise<Response> {
   if (!user) return json({ error: "Unauthorized: invalid Supabase token" }, 401);
 
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-  const { profile, wallet } = await ensureUserProfileAndWallet(env, user, body);
+  const [{ profile, wallet }, pricing] = await Promise.all([
+    ensureUserProfileAndWallet(env, user, body),
+    getPricingConfig(env),
+  ]);
+  const isAdmin = isAdminUser(user, pricing);
 
   return json({
     ok: true,
-    user: { id: user.id, email: user.email },
+    user: { id: user.id, email: user.email, is_admin: isAdmin },
     profile,
     wallet,
+    pricing,
   });
 }
 
@@ -250,18 +336,21 @@ async function handleWalletBalance(req: Request, env: Env): Promise<Response> {
   const user = await verifySupabaseUser(req, env);
   if (!user) return json({ error: "Unauthorized: invalid Supabase token" }, 401);
 
-  const { wallet } = await ensureUserProfileAndWallet(env, user);
-  const ledgerRes = await supabaseRest<Array<Record<string, unknown>>>(
-    env,
-    `credit_ledger?user_id=eq.${encodeURIComponent(user.id)}&order=created_at.desc&limit=20`
-  );
-  const [pricing, appRelease] = await Promise.all([
+  const [{ wallet }, ledgerRes, pricing, appRelease] = await Promise.all([
+    ensureUserProfileAndWallet(env, user),
+    supabaseRest<Array<Record<string, unknown>>>(
+      env,
+      `credit_ledger?user_id=eq.${encodeURIComponent(user.id)}&order=created_at.desc&limit=20`
+    ),
     getPricingConfig(env),
     getAppReleaseConfig(env),
   ]);
 
+  const isAdmin = isAdminUser(user, pricing);
+
   return json({
     ok: true,
+    is_admin: isAdmin,
     wallet,
     recent_ledger: Array.isArray(ledgerRes.data) ? ledgerRes.data : [],
     config: {
@@ -271,17 +360,20 @@ async function handleWalletBalance(req: Request, env: Env): Promise<Response> {
   });
 }
 
-async function handleAiGenerate(req: Request, env: Env): Promise<Response> {
+async function handleAiGenerate(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const user = await verifySupabaseUser(req, env);
   if (!user) return json({ error: "Unauthorized: invalid Supabase token" }, 401);
 
-  if (!env.DEEPSEEK_API_KEY) {
-    return json({ error: "Server DEEPSEEK_API_KEY is not configured" }, 500);
+  const pricing = await getPricingConfig(env);
+  const isAdmin = isAdminUser(user, pricing);
+
+  if (!pricing.deepseek_enabled && !isAdmin) {
+    return json({ error: "Cloud AI generation is temporarily paused by admin" }, 503);
   }
 
-  const pricing = await getPricingConfig(env);
-  if (!pricing.deepseek_enabled) {
-    return json({ error: "Cloud AI generation is temporarily paused by admin" }, 503);
+  const { key: activeDeepSeekKey, keyId } = await resolveActiveDeepSeekKey(env);
+  if (!activeDeepSeekKey) {
+    return json({ error: "No active DeepSeek API key configured by admin" }, 500);
   }
 
   const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
@@ -293,36 +385,77 @@ async function handleAiGenerate(req: Request, env: Env): Promise<Response> {
   const upstreamModel = env.DEEPSEEK_MODEL_OVERRIDE?.trim() || requestedModel;
   const actionType = typeof body.action_type === "string" ? body.action_type : "story";
   const durationPreset = typeof body.duration_preset === "string" ? body.duration_preset : null;
+  const rawVideoSeconds = parseVideoSeconds(durationPreset, body.video_seconds);
   const requestId =
     (typeof body.request_id === "string" && body.request_id.trim()) || crypto.randomUUID();
+  const isChapterFollowUp = actionType === "video_chapter";
 
-  const reserveAmount =
-    actionType === "chat" ? pricing.reserve_chat_credits : pricing.reserve_story_credits;
+  // Enforce minimum 60s charge on all video generations (anti-Shorts drain rule)
+  const chargeSeconds =
+    actionType === "chat"
+      ? Math.max(1, pricing.chat_charge_seconds)
+      : Math.max(pricing.min_video_charge_seconds || 60, rawVideoSeconds);
 
-  const reserveRes = await supabaseRpc<
-    Array<{ ok: boolean; message: string; credits_balance: number; reserved_credits: number }>
-  >(env, "reserve_credits", {
-    p_user_id: user.id,
-    p_amount: reserveAmount,
-    p_request_id: requestId,
-    p_model: requestedModel,
-    p_action_type: actionType,
-    p_duration_preset: durationPreset,
-  });
+  let currentBalance = 0;
 
-  const reserveRow = Array.isArray(reserveRes.data) ? reserveRes.data[0] : null;
-  if (!reserveRes.ok || !reserveRow) {
-    return json({ error: "Failed to reserve credits", detail: reserveRes.data }, 500);
-  }
-  if (!reserveRow.ok) {
-    return json(
-      {
-        error: "Insufficient credits. Upgrade to Pro or use offline Gemma 4 E2B.",
-        code: reserveRow.message,
-        credits_balance: reserveRow.credits_balance,
-      },
-      402
-    );
+  if (!isAdmin) {
+    if (isChapterFollowUp) {
+      // Verify an open pending reservation exists for this generation_id within last 10 minutes
+      const existingRes = await supabaseRest<
+        Array<{
+          id: string;
+          status: string;
+          created_at: string;
+          seconds_reserved: number;
+          prompt_tokens: number;
+          completion_tokens: number;
+          estimated_cost_usd: number;
+        }>
+      >(
+        env,
+        `ai_usage_logs?request_id=eq.${encodeURIComponent(requestId)}&user_id=eq.${encodeURIComponent(user.id)}&select=id,status,created_at,seconds_reserved,prompt_tokens,completion_tokens,estimated_cost_usd`
+      );
+      const job = Array.isArray(existingRes.data) ? existingRes.data[0] : null;
+      if (!job || job.status !== "pending") {
+        return json(
+          { error: "Video session expired or already settled. Start a new video generation." },
+          402
+        );
+      }
+      const ageMs = Date.now() - new Date(job.created_at).getTime();
+      if (ageMs > 10 * 60 * 1000) {
+        return json({ error: "Video generation session timed out." }, 408);
+      }
+    } else {
+      const reserveRes = await supabaseRpc<
+        Array<{ ok: boolean; message: string; seconds_balance: number; reserved_seconds: number }>
+      >(env, "reserve_seconds", {
+        p_user_id: user.id,
+        p_seconds: chargeSeconds,
+        p_request_id: requestId,
+        p_model: requestedModel,
+        p_action_type: actionType,
+        p_duration_preset: durationPreset,
+        p_video_seconds: rawVideoSeconds,
+      });
+
+      const reserveRow = Array.isArray(reserveRes.data) ? reserveRes.data[0] : null;
+      if (!reserveRes.ok || !reserveRow) {
+        return json({ error: "Failed to reserve video seconds", detail: reserveRes.data }, 500);
+      }
+      currentBalance = reserveRow.seconds_balance;
+      if (!reserveRow.ok) {
+        return json(
+          {
+            error: `Subscription required: need ${chargeSeconds}s (${Math.ceil(chargeSeconds / 60)} min) for Cloud DeepSeek. Buy a pack or use free offline Gemma 4 E2B.`,
+            code: "subscription_required",
+            seconds_balance: reserveRow.seconds_balance,
+            required_seconds: chargeSeconds,
+          },
+          402
+        );
+      }
+    }
   }
 
   const startedAt = Date.now();
@@ -345,11 +478,20 @@ async function handleAiGenerate(req: Request, env: Env): Promise<Response> {
     const aiRes = await fetch(`${deepseekBase}/v1/chat/completions`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${env.DEEPSEEK_API_KEY}`,
+        Authorization: `Bearer ${activeDeepSeekKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(deepseekPayload),
     });
+
+    if (keyId) {
+      ctx.waitUntil(
+        supabaseRest(env, `inkmotion_api_keys?id=eq.${encodeURIComponent(keyId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ last_used_at: new Date().toISOString() }),
+        })
+      );
+    }
 
     const latencyMs = Date.now() - startedAt;
     const rawText = await aiRes.text();
@@ -362,18 +504,20 @@ async function handleAiGenerate(req: Request, env: Env): Promise<Response> {
 
     if (!aiRes.ok) {
       const errMsg = `DeepSeek HTTP ${aiRes.status}: ${rawText.slice(0, 400)}`;
-      await supabaseRpc(env, "settle_credits", {
-        p_user_id: user.id,
-        p_request_id: requestId,
-        p_actual_credits: 0,
-        p_prompt_tokens: 0,
-        p_completion_tokens: 0,
-        p_cost_usd: 0,
-        p_latency_ms: latencyMs,
-        p_status: "failed",
-        p_error: errMsg,
-      });
-      return json({ error: errMsg, credits_refunded: true }, aiRes.status);
+      if (!isAdmin && actionType !== "video_outline" && !isChapterFollowUp) {
+        await supabaseRpc(env, "settle_seconds", {
+          p_user_id: user.id,
+          p_request_id: requestId,
+          p_actual_seconds: 0,
+          p_prompt_tokens: 0,
+          p_completion_tokens: 0,
+          p_cost_usd: 0,
+          p_latency_ms: latencyMs,
+          p_status: "failed",
+          p_error: errMsg,
+        });
+      }
+      return json({ error: errMsg }, aiRes.status);
     }
 
     const usage = (aiJson.usage ?? {}) as {
@@ -384,21 +528,108 @@ async function handleAiGenerate(req: Request, env: Env): Promise<Response> {
     const promptTokens = Number(usage.prompt_tokens ?? 0);
     const completionTokens = Number(usage.completion_tokens ?? 0);
     const totalTokens = Number(usage.total_tokens ?? promptTokens + completionTokens);
-
     const estimatedCostUsd = Number(
       ((promptTokens / 1_000_000) * 0.27 + (completionTokens / 1_000_000) * 1.1).toFixed(6)
     );
-    const actualCredits =
-      totalTokens > 0
-        ? Math.max(1, Math.ceil((totalTokens / 1000) * pricing.credits_per_1k_tokens))
-        : reserveAmount;
 
+    if (isAdmin) {
+      // Log admin usage with 0s charged
+      const adminReqId = `${requestId}_${crypto.randomUUID().slice(0, 8)}`;
+      ctx.waitUntil(
+        supabaseRest(env, "ai_usage_logs", {
+          method: "POST",
+          body: JSON.stringify({
+            user_id: user.id,
+            request_id: adminReqId,
+            model: requestedModel,
+            action_type: actionType,
+            duration_preset: durationPreset,
+            video_seconds: rawVideoSeconds,
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: totalTokens,
+            estimated_cost_usd: estimatedCostUsd,
+            seconds_reserved: 0,
+            seconds_charged: 0,
+            is_admin_bypass: true,
+            latency_ms: latencyMs,
+            status: "success",
+            settled_at: new Date().toISOString(),
+          }),
+        })
+      );
+      return json({
+        ...aiJson,
+        inkmotion_meta: {
+          request_id: requestId,
+          is_admin: true,
+          seconds_charged: 0,
+          seconds_balance: 999999,
+          latency_ms: latencyMs,
+        },
+      });
+    }
+
+    if (actionType === "video_outline" || isChapterFollowUp) {
+      // Accumulate token usage & cost onto the pending video job row
+      const curRes = await supabaseRest<
+        Array<{
+          prompt_tokens: number;
+          completion_tokens: number;
+          estimated_cost_usd: number;
+          latency_ms: number;
+        }>
+      >(
+        env,
+        `ai_usage_logs?request_id=eq.${encodeURIComponent(requestId)}&user_id=eq.${encodeURIComponent(user.id)}&select=prompt_tokens,completion_tokens,estimated_cost_usd,latency_ms`
+      );
+      const cur = Array.isArray(curRes.data) ? curRes.data[0] : null;
+      if (cur) {
+        const nextIn = Number(cur.prompt_tokens || 0) + promptTokens;
+        const nextOut = Number(cur.completion_tokens || 0) + completionTokens;
+        const nextCost = Number((Number(cur.estimated_cost_usd || 0) + estimatedCostUsd).toFixed(6));
+        const nextLatency = Number(cur.latency_ms || 0) + latencyMs;
+        await supabaseRest(
+          env,
+          `ai_usage_logs?request_id=eq.${encodeURIComponent(requestId)}&user_id=eq.${encodeURIComponent(user.id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              prompt_tokens: nextIn,
+              completion_tokens: nextOut,
+              total_tokens: nextIn + nextOut,
+              estimated_cost_usd: nextCost,
+              latency_ms: nextLatency,
+            }),
+          }
+        );
+      }
+
+      const wRes = await supabaseRest<Array<{ seconds_balance: number }>>(
+        env,
+        `user_wallets?user_id=eq.${encodeURIComponent(user.id)}&select=seconds_balance`
+      );
+      const bal = Array.isArray(wRes.data) && wRes.data[0] ? wRes.data[0].seconds_balance : currentBalance;
+
+      return json({
+        ...aiJson,
+        inkmotion_meta: {
+          request_id: requestId,
+          is_admin: false,
+          seconds_charged: chargeSeconds,
+          seconds_balance: bal,
+          latency_ms: latencyMs,
+        },
+      });
+    }
+
+    // Single-shot generation ("story" or "chat"): settle immediately
     const settleRes = await supabaseRpc<
-      Array<{ ok: boolean; credits_balance: number; credits_charged: number }>
-    >(env, "settle_credits", {
+      Array<{ ok: boolean; seconds_balance: number; seconds_charged: number }>
+    >(env, "settle_seconds", {
       p_user_id: user.id,
       p_request_id: requestId,
-      p_actual_credits: actualCredits,
+      p_actual_seconds: chargeSeconds,
       p_prompt_tokens: promptTokens,
       p_completion_tokens: completionTokens,
       p_cost_usd: estimatedCostUsd,
@@ -412,27 +643,90 @@ async function handleAiGenerate(req: Request, env: Env): Promise<Response> {
       ...aiJson,
       inkmotion_meta: {
         request_id: requestId,
-        credits_charged: settleRow?.credits_charged ?? actualCredits,
-        credits_balance: settleRow?.credits_balance ?? reserveRow.credits_balance,
+        is_admin: false,
+        seconds_charged: settleRow?.seconds_charged ?? chargeSeconds,
+        seconds_balance: settleRow?.seconds_balance ?? currentBalance,
         latency_ms: latencyMs,
       },
     });
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : "Upstream DeepSeek error";
-    await supabaseRpc(env, "settle_credits", {
-      p_user_id: user.id,
-      p_request_id: requestId,
-      p_actual_credits: 0,
-      p_prompt_tokens: 0,
-      p_completion_tokens: 0,
-      p_cost_usd: 0,
-      p_latency_ms: latencyMs,
-      p_status: "failed",
-      p_error: message,
-    });
-    return json({ error: message, credits_refunded: true }, 502);
+    if (!isAdmin && actionType !== "video_outline" && !isChapterFollowUp) {
+      await supabaseRpc(env, "settle_seconds", {
+        p_user_id: user.id,
+        p_request_id: requestId,
+        p_actual_seconds: 0,
+        p_prompt_tokens: 0,
+        p_completion_tokens: 0,
+        p_cost_usd: 0,
+        p_latency_ms: latencyMs,
+        p_status: "failed",
+        p_error: message,
+      });
+    }
+    return json({ error: message }, 502);
   }
+}
+
+async function handleAiSettle(req: Request, env: Env): Promise<Response> {
+  const user = await verifySupabaseUser(req, env);
+  if (!user) return json({ error: "Unauthorized: invalid Supabase token" }, 401);
+
+  const pricing = await getPricingConfig(env);
+  if (isAdminUser(user, pricing)) {
+    return json({ ok: true, is_admin: true, seconds_balance: 999999, seconds_charged: 0 });
+  }
+
+  const body = (await req.json().catch(() => null)) as {
+    request_id?: string;
+    status?: string;
+    error?: string | null;
+  } | null;
+  if (!body?.request_id) {
+    return json({ error: "Missing request_id" }, 400);
+  }
+
+  const curRes = await supabaseRest<
+    Array<{
+      seconds_reserved: number;
+      prompt_tokens: number;
+      completion_tokens: number;
+      estimated_cost_usd: number;
+      latency_ms: number;
+    }>
+  >(
+    env,
+    `ai_usage_logs?request_id=eq.${encodeURIComponent(body.request_id)}&user_id=eq.${encodeURIComponent(user.id)}&select=seconds_reserved,prompt_tokens,completion_tokens,estimated_cost_usd,latency_ms`
+  );
+  const cur = Array.isArray(curRes.data) ? curRes.data[0] : null;
+  if (!cur) {
+    return json({ ok: false, error: "Reservation not found" }, 404);
+  }
+
+  const status = body.status === "failed" ? "failed" : "success";
+  const actualSeconds = status === "failed" ? 0 : Math.max(60, Number(cur.seconds_reserved || 60));
+
+  const settleRes = await supabaseRpc<
+    Array<{ ok: boolean; seconds_balance: number; seconds_charged: number }>
+  >(env, "settle_seconds", {
+    p_user_id: user.id,
+    p_request_id: body.request_id,
+    p_actual_seconds: actualSeconds,
+    p_prompt_tokens: Number(cur.prompt_tokens || 0),
+    p_completion_tokens: Number(cur.completion_tokens || 0),
+    p_cost_usd: Number(cur.estimated_cost_usd || 0),
+    p_latency_ms: Number(cur.latency_ms || 0),
+    p_status: status,
+    p_error: body.error ?? null,
+  });
+
+  const row = Array.isArray(settleRes.data) ? settleRes.data[0] : null;
+  return json({
+    ok: true,
+    seconds_balance: row?.seconds_balance ?? 0,
+    seconds_charged: row?.seconds_charged ?? actualSeconds,
+  });
 }
 
 async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response> {
@@ -461,7 +755,7 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
   }
 
   const pricing = await getPricingConfig(env);
-  let creditsToGrant = 0;
+  let secondsToGrant = 0;
   let planTier: string | null = null;
   let subStatus: string | null = null;
 
@@ -470,15 +764,23 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
     eventType === "RENEWAL" ||
     eventType === "NON_RENEWING_PURCHASE"
   ) {
-    if (productId === pricing.pro_monthly_product_id || productId.includes("pro")) {
-      creditsToGrant = pricing.pro_monthly_credits;
-      planTier = "pro_monthly";
+    const matchedPlan = pricing.plans.find((p) => p.id === productId);
+    if (matchedPlan) {
+      secondsToGrant = matchedPlan.seconds;
+      planTier = matchedPlan.id;
       subStatus = "active";
-    } else if (productId === pricing.pack_10m_product_id || productId.includes("pack")) {
-      creditsToGrant = pricing.pack_10m_credits;
-      planTier = "credit_pack";
+    } else if (productId.includes("60m") || productId.includes("pro")) {
+      secondsToGrant = 3600;
+      planTier = "inkmotion_pack_60m";
+      subStatus = "active";
+    } else if (productId.includes("35m")) {
+      secondsToGrant = 2100;
+      planTier = "inkmotion_pack_35m";
+      subStatus = "active";
     } else {
-      creditsToGrant = pricing.pack_10m_credits;
+      secondsToGrant = 900;
+      planTier = "inkmotion_pack_15m";
+      subStatus = "active";
     }
   } else if (eventType === "CANCELLATION") {
     subStatus = "cancelled";
@@ -503,10 +805,10 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
     }),
   });
 
-  if (creditsToGrant > 0 || subStatus) {
-    await supabaseRpc(env, "grant_credits", {
+  if (secondsToGrant > 0 || subStatus) {
+    await supabaseRpc(env, "grant_seconds", {
       p_user_id: appUserId,
-      p_amount: creditsToGrant,
+      p_seconds: secondsToGrant,
       p_tx_type: eventType === "RENEWAL" ? "subscription_renewal" : "purchase",
       p_reference_id: eventId,
       p_description: `RevenueCat ${eventType} (${productId})`,
@@ -521,7 +823,7 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
 }
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -539,7 +841,10 @@ export default {
       return handleWalletBalance(req, env);
     }
     if (req.method === "POST" && path === "/v1/ai/generate") {
-      return handleAiGenerate(req, env);
+      return handleAiGenerate(req, env, ctx);
+    }
+    if (req.method === "POST" && path === "/v1/ai/settle") {
+      return handleAiSettle(req, env);
     }
     if (req.method === "POST" && path === "/v1/webhooks/revenuecat") {
       return handleRevenueCatWebhook(req, env);
@@ -553,5 +858,3 @@ export default {
     await supabaseRest(env, "inkmotion_app_config?select=key&limit=1");
   },
 };
-
-
