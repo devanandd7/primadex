@@ -1,4 +1,4 @@
-﻿import { NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { requirePrimadexAdmin } from "@/lib/inkmotion-admin-auth";
 import { getSupabaseAdminConfig, supabaseAdminRest } from "@/lib/supabase-inkmotion";
 import { getInkMotionMongoClient, isInkMotionMongoConfigured } from "@/lib/mongodb-inkmotion";
@@ -12,30 +12,31 @@ export async function GET() {
   const supaCfg = getSupabaseAdminConfig();
   const mongoConfigured = isInkMotionMongoConfigured();
 
-  let supabaseStats = {
+  const supabaseStats = {
     totalUsers: 0,
     activeProSubscribers: 0,
-    totalCreditsBalance: 0,
-    totalCreditsSpent: 0,
+    totalSecondsBalance: 0,
+    totalSecondsSpent: 0,
     totalAiRequests: 0,
     successfulAiRequests: 0,
     failedAiRequests: 0,
     totalTokens: 0,
     totalEstimatedCostUsd: 0,
+    activeApiKeyName: null as string | null,
     error: null as string | null,
   };
 
   if (supaCfg.configured) {
-    const [profilesRes, walletsRes, aiRes] = await Promise.all([
+    const [profilesRes, walletsRes, aiRes, keysRes] = await Promise.all([
       supabaseAdminRest<Array<{ id: string }>>("user_profiles?select=id"),
       supabaseAdminRest<
         Array<{
-          credits_balance: number;
-          lifetime_spent: number;
+          seconds_balance: number;
+          lifetime_seconds_spent: number;
           subscription_status: string;
           plan_tier: string;
         }>
-      >("user_wallets?select=credits_balance,lifetime_spent,subscription_status,plan_tier"),
+      >("user_wallets?select=seconds_balance,lifetime_seconds_spent,subscription_status,plan_tier"),
       supabaseAdminRest<
         Array<{
           total_tokens: number;
@@ -43,6 +44,9 @@ export async function GET() {
           status: string;
         }>
       >("ai_usage_logs?select=total_tokens,estimated_cost_usd,status&limit=5000"),
+      supabaseAdminRest<Array<{ name: string }>>(
+        "inkmotion_api_keys?provider=eq.deepseek&is_active=eq.true&limit=1&select=name"
+      ),
     ]);
 
     if (!profilesRes.ok) {
@@ -54,14 +58,14 @@ export async function GET() {
 
       supabaseStats.totalUsers = profiles.length;
       supabaseStats.activeProSubscribers = wallets.filter(
-        (w) => w.subscription_status === "active" && w.plan_tier !== "free"
+        (w) => Number(w.seconds_balance || 0) > 0 || (w.subscription_status === "active" && w.plan_tier !== "free")
       ).length;
-      supabaseStats.totalCreditsBalance = wallets.reduce(
-        (sum, w) => sum + Number(w.credits_balance || 0),
+      supabaseStats.totalSecondsBalance = wallets.reduce(
+        (sum, w) => sum + Number(w.seconds_balance || 0),
         0
       );
-      supabaseStats.totalCreditsSpent = wallets.reduce(
-        (sum, w) => sum + Number(w.lifetime_spent || 0),
+      supabaseStats.totalSecondsSpent = wallets.reduce(
+        (sum, w) => sum + Number(w.lifetime_seconds_spent || 0),
         0
       );
       supabaseStats.totalAiRequests = aiLogs.length;
@@ -71,10 +75,11 @@ export async function GET() {
       supabaseStats.totalEstimatedCostUsd = Number(
         aiLogs.reduce((sum, a) => sum + Number(a.estimated_cost_usd || 0), 0).toFixed(6)
       );
+      supabaseStats.activeApiKeyName = keysRes.data?.[0]?.name || "Cloudflare ENV Fallback";
     }
   }
 
-  let mongoStats = {
+  const mongoStats = {
     totalMonthlyDocs: 0,
     uniqueInstalls: 0,
     totalSessions: 0,
@@ -139,4 +144,3 @@ export async function GET() {
     mongo: mongoStats,
   });
 }
-
