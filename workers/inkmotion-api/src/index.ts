@@ -6,6 +6,7 @@ export interface Env {
   SUPABASE_SERVICE_ROLE_KEY: string;
   DEEPSEEK_API_KEY?: string;
   REVENUECAT_WEBHOOK_AUTH?: string;
+  REVENUECAT_SECRET_API_KEY?: string;
   DEEPSEEK_BASE_URL?: string;
   DEEPSEEK_MODEL_OVERRIDE?: string;
   DEFAULT_WELCOME_SECONDS?: string;
@@ -95,6 +96,54 @@ function json(data: unknown, status = 200): Response {
 
 function cleanBaseUrl(url: string): string {
   return url.replace(/\/+$/, "");
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_REGEX.test(value.trim());
+}
+
+function normalizeProductId(rawId: string): string {
+  return rawId.split(":")[0].trim();
+}
+
+function resolvePlanDetails(
+  rawProductId: string,
+  pricing: PricingConfig
+): { seconds: number; planTier: string } | null {
+  const baseId = normalizeProductId(rawProductId);
+  if (!baseId) return null;
+
+  const matched = pricing.plans.find((p) => p.id === baseId || normalizeProductId(p.id) === baseId);
+  if (matched) {
+    return { seconds: matched.seconds, planTier: matched.id };
+  }
+
+  const lower = baseId.toLowerCase();
+  if (lower.includes("60m") || lower.includes("1h") || lower.includes("pro")) {
+    return { seconds: 3600, planTier: "inkmotion_pack_60m" };
+  }
+  if (lower.includes("35m") || lower.includes("creator")) {
+    return { seconds: 2100, planTier: "inkmotion_pack_35m" };
+  }
+  if (lower.includes("15m") || lower.includes("starter")) {
+    return { seconds: 900, planTier: "inkmotion_pack_15m" };
+  }
+  return null;
+}
+
+function extractUuidFromEvent(event: Record<string, unknown>): string | null {
+  const candidates: unknown[] = [
+    event.app_user_id,
+    event.original_app_user_id,
+    ...(Array.isArray(event.aliases) ? event.aliases : []),
+    ...(Array.isArray(event.transferred_to) ? event.transferred_to : []),
+  ];
+  for (const c of candidates) {
+    if (isUuid(c)) return c.trim();
+  }
+  return null;
 }
 
 async function verifySupabaseUser(req: Request, env: Env): Promise<SupabaseAuthUser | null> {
@@ -731,8 +780,10 @@ async function handleAiSettle(req: Request, env: Env): Promise<Response> {
 
 async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response> {
   if (env.REVENUECAT_WEBHOOK_AUTH) {
-    const auth = req.headers.get("Authorization") || "";
-    if (auth !== env.REVENUECAT_WEBHOOK_AUTH) {
+    const expected = env.REVENUECAT_WEBHOOK_AUTH.trim();
+    const auth = (req.headers.get("Authorization") || "").trim();
+    const bearerStripped = auth.startsWith("Bearer ") ? auth.slice(7).trim() : auth;
+    if (auth !== expected && bearerStripped !== expected) {
       return json({ error: "Unauthorized webhook" }, 401);
     }
   }
@@ -743,16 +794,30 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
   const event = payload?.event;
   if (!event) return json({ error: "Missing event object" }, 400);
 
-  const eventId = String(event.id || "");
-  const eventType = String(event.type || "");
-  const appUserId = String(event.app_user_id || "");
-  const productId = String(event.product_id || "");
+  const eventId = String(event.id || "").trim();
+  const eventType = String(event.type || "").trim();
+
+  if (eventType === "TEST") {
+    return json({ ok: true, test: true, message: "InkMotion webhook verified" });
+  }
+
+  const userUuid = extractUuidFromEvent(event);
+  if (!userUuid || !eventId) {
+    return json({ ok: true, ignored: "missing valid UUID user_id or event.id" });
+  }
+
+  const rawProductId = String(
+    (eventType === "PRODUCT_CHANGE" && typeof event.new_product_id === "string" && event.new_product_id) ||
+      event.product_id ||
+      ""
+  ).trim();
+  const normalizedProductId = normalizeProductId(rawProductId);
+  const txRefId =
+    typeof event.transaction_id === "string" && event.transaction_id.trim()
+      ? event.transaction_id.trim()
+      : eventId;
   const expirationAtMs = typeof event.expiration_at_ms === "number" ? event.expiration_at_ms : null;
   const purchasedAtMs = typeof event.purchased_at_ms === "number" ? event.purchased_at_ms : null;
-
-  if (!appUserId || !eventId) {
-    return json({ ok: true, ignored: "missing app_user_id or event.id" });
-  }
 
   const pricing = await getPricingConfig(env);
   let secondsToGrant = 0;
@@ -762,26 +827,21 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
   if (
     eventType === "INITIAL_PURCHASE" ||
     eventType === "RENEWAL" ||
-    eventType === "NON_RENEWING_PURCHASE"
+    eventType === "NON_RENEWING_PURCHASE" ||
+    eventType === "PRODUCT_CHANGE"
   ) {
-    const matchedPlan = pricing.plans.find((p) => p.id === productId);
-    if (matchedPlan) {
-      secondsToGrant = matchedPlan.seconds;
-      planTier = matchedPlan.id;
-      subStatus = "active";
-    } else if (productId.includes("60m") || productId.includes("pro")) {
-      secondsToGrant = 3600;
-      planTier = "inkmotion_pack_60m";
-      subStatus = "active";
-    } else if (productId.includes("35m")) {
-      secondsToGrant = 2100;
-      planTier = "inkmotion_pack_35m";
+    const resolved = resolvePlanDetails(normalizedProductId, pricing);
+    if (resolved) {
+      secondsToGrant = resolved.seconds;
+      planTier = resolved.planTier;
       subStatus = "active";
     } else {
       secondsToGrant = 900;
-      planTier = "inkmotion_pack_15m";
+      planTier = normalizedProductId || "inkmotion_pack_15m";
       subStatus = "active";
     }
+  } else if (eventType === "UNCANCELLATION") {
+    subStatus = "active";
   } else if (eventType === "CANCELLATION") {
     subStatus = "cancelled";
   } else if (eventType === "EXPIRATION") {
@@ -793,8 +853,8 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
     method: "POST",
     headers: { Prefer: "resolution=merge-duplicates" },
     body: JSON.stringify({
-      user_id: appUserId,
-      product_id: productId || "unknown",
+      user_id: userUuid,
+      product_id: normalizedProductId || "unknown",
       store: "play_store",
       status: subStatus || eventType.toLowerCase(),
       purchased_at: purchasedAtMs ? new Date(purchasedAtMs).toISOString() : null,
@@ -806,20 +866,153 @@ async function handleRevenueCatWebhook(req: Request, env: Env): Promise<Response
   });
 
   if (secondsToGrant > 0 || subStatus) {
-    await supabaseRpc(env, "grant_seconds", {
-      p_user_id: appUserId,
+    const grantRes = await supabaseRpc(env, "grant_seconds", {
+      p_user_id: userUuid,
       p_seconds: secondsToGrant,
       p_tx_type: eventType === "RENEWAL" ? "subscription_renewal" : "purchase",
-      p_reference_id: eventId,
-      p_description: `RevenueCat ${eventType} (${productId})`,
+      p_reference_id: txRefId,
+      p_description: `RevenueCat ${eventType} (${normalizedProductId || "pack"})`,
       p_plan_tier: planTier,
       p_sub_status: subStatus,
       p_expires_at: expirationAtMs ? new Date(expirationAtMs).toISOString() : null,
-      p_metadata: { event_type: eventType, product_id: productId },
+      p_metadata: { event_id: eventId, event_type: eventType, product_id: normalizedProductId, transaction_id: txRefId },
+    });
+    if (!grantRes.ok) {
+      // Return 500 so RevenueCat retries instead of silently dropping paid quota
+      return json({ error: "Failed to grant subscription quota", detail: grantRes.data }, 500);
+    }
+  }
+
+  return json({ ok: true, processed: eventType, event_id: eventId, reference_id: txRefId });
+}
+
+interface RcSubscriberResponse {
+  subscriber?: {
+    subscriptions?: Record<
+      string,
+      {
+        store_transaction_id?: string;
+        purchase_date?: string;
+        expires_date?: string | null;
+        unsubscribe_detected_at?: string | null;
+      }
+    >;
+    non_subscriptions?: Record<
+      string,
+      Array<{
+        id?: string;
+        store_transaction_id?: string;
+        purchase_date?: string;
+      }>
+    >;
+  };
+}
+
+async function handleBillingSync(req: Request, env: Env): Promise<Response> {
+  const user = await verifySupabaseUser(req, env);
+  if (!user) return json({ error: "Unauthorized: invalid Supabase token" }, 401);
+
+  const [{ wallet: initialWallet }, pricing] = await Promise.all([
+    ensureUserProfileAndWallet(env, user),
+    getPricingConfig(env),
+  ]);
+
+  const rcSecret = (env.REVENUECAT_SECRET_API_KEY || "").trim();
+  if (!rcSecret) {
+    return json({
+      ok: true,
+      verified_via: "webhook_pending",
+      granted_count: 0,
+      wallet: initialWallet,
     });
   }
 
-  return json({ ok: true, processed: eventType, event_id: eventId });
+  const rcRes = await fetch(`https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(user.id)}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${rcSecret}`,
+      "Content-Type": "application/json",
+    },
+  });
+
+  if (!rcRes.ok) {
+    return json({
+      ok: false,
+      verified_via: "revenuecat_api_error",
+      status: rcRes.status,
+      wallet: initialWallet,
+    });
+  }
+
+  const rcData = (await rcRes.json().catch(() => null)) as RcSubscriberResponse | null;
+  const subObj = rcData?.subscriber;
+  let grantedCount = 0;
+
+  if (subObj?.non_subscriptions) {
+    for (const [rawPid, entries] of Object.entries(subObj.non_subscriptions)) {
+      const resolved = resolvePlanDetails(rawPid, pricing);
+      if (!resolved || !Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        const txId = (entry.store_transaction_id || entry.id || "").trim();
+        if (!txId) continue;
+        const grantRes = await supabaseRpc<Array<{ ok: boolean; duplicate: boolean }>>(env, "grant_seconds", {
+          p_user_id: user.id,
+          p_seconds: resolved.seconds,
+          p_tx_type: "purchase",
+          p_reference_id: txId,
+          p_description: `RevenueCat verified pack (${resolved.planTier})`,
+          p_plan_tier: resolved.planTier,
+          p_sub_status: "active",
+          p_expires_at: null,
+          p_metadata: { source: "billing_sync", product_id: rawPid, purchase_date: entry.purchase_date ?? null },
+        });
+        const row = Array.isArray(grantRes.data) ? grantRes.data[0] : null;
+        if (grantRes.ok && row?.ok && !row.duplicate) {
+          grantedCount += 1;
+        }
+      }
+    }
+  }
+
+  if (subObj?.subscriptions) {
+    for (const [rawPid, sub] of Object.entries(subObj.subscriptions)) {
+      const resolved = resolvePlanDetails(rawPid, pricing);
+      if (!resolved) continue;
+      const expMs = sub.expires_date ? Date.parse(sub.expires_date) : Number.NaN;
+      const isActive = Number.isNaN(expMs) || expMs > Date.now();
+      const txId = (sub.store_transaction_id || "").trim();
+      if (isActive && txId) {
+        const grantRes = await supabaseRpc<Array<{ ok: boolean; duplicate: boolean }>>(env, "grant_seconds", {
+          p_user_id: user.id,
+          p_seconds: resolved.seconds,
+          p_tx_type: "purchase",
+          p_reference_id: txId,
+          p_description: `RevenueCat verified subscription (${resolved.planTier})`,
+          p_plan_tier: resolved.planTier,
+          p_sub_status: sub.unsubscribe_detected_at ? "cancelled" : "active",
+          p_expires_at: sub.expires_date ?? null,
+          p_metadata: { source: "billing_sync", product_id: rawPid, purchase_date: sub.purchase_date ?? null },
+        });
+        const row = Array.isArray(grantRes.data) ? grantRes.data[0] : null;
+        if (grantRes.ok && row?.ok && !row.duplicate) {
+          grantedCount += 1;
+        }
+      }
+    }
+  }
+
+  const walletCheck = await supabaseRest<Array<Record<string, unknown>>>(
+    env,
+    `user_wallets?user_id=eq.${encodeURIComponent(user.id)}&select=*`
+  );
+  const freshWallet = Array.isArray(walletCheck.data) ? walletCheck.data[0] : initialWallet;
+
+  return json({
+    ok: true,
+    verified_via: "revenuecat_api",
+    granted_count: grantedCount,
+    wallet: freshWallet,
+  });
 }
 
 export default {
@@ -845,6 +1038,9 @@ export default {
     }
     if (req.method === "POST" && path === "/v1/ai/settle") {
       return handleAiSettle(req, env);
+    }
+    if (req.method === "POST" && path === "/v1/billing/sync") {
+      return handleBillingSync(req, env);
     }
     if (req.method === "POST" && path === "/v1/webhooks/revenuecat") {
       return handleRevenueCatWebhook(req, env);
