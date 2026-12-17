@@ -70,6 +70,10 @@ export default function InkMotionAccountDeletionPage() {
             Request permanent deletion of your InkMotion (<span className="font-mono">com.primadex.drawingandstory</span>)
             account, email profile, saved quota wallet, and usage logs.
           </p>
+          <p className="text-white/50 text-sm mt-3">
+            Tip: You can also delete your account instantly inside the InkMotion app — open your Profile
+            (top-right avatar) → <strong>Delete Account</strong>.
+          </p>
         </header>
 
         <div className="bg-white/5 border border-white/10 rounded-[28px] p-7 md:p-10 space-y-6">

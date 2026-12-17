@@ -3,5 +3,7 @@ SUPABASE_ANON_KEY=your_supabase_anon_key
 SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
 DEEPSEEK_API_KEY=sk-your-deepseek-api-key
 REVENUECAT_WEBHOOK_AUTH=Bearer your-revenuecat-webhook-secret
+# RevenueCat secret API key (sk_...) — enables instant /v1/billing/sync verification
+REVENUECAT_SECRET_API_KEY=sk-your-revenuecat-secret-api-key
 # Optional: override incoming model name (e.g. "deepseek-chat")
 # DEEPSEEK_MODEL_OVERRIDE=deepseek-chat
