@@ -1,3 +1,4 @@
+import Link from "next/link";
 import Navbar from "@/components/ui/Navbar";
 import Footer from "@/components/ui/Footer";
 import { Shield, Lock, Eye, FileText } from "lucide-react";
@@ -14,7 +15,21 @@ export default function PrivacyPage() {
             Data Protection
           </div>
           <h1 className="text-5xl font-bold tracking-tight mb-4">Privacy Policy</h1>
-          <p className="text-white/50 text-lg">Last Updated: May 10, 2026</p>
+          <p className="text-white/50 text-lg">Last Updated: December 17, 2026</p>
+          <div className="mt-6 flex flex-wrap justify-center gap-3 text-sm">
+            <Link
+              href="/inkmotion/privacy-policy"
+              className="px-4 py-2 rounded-xl border border-brand-accent/40 bg-brand-accent/10 text-brand-accent font-medium hover:bg-brand-accent/20 transition"
+            >
+              InkMotion Android App Privacy Policy →
+            </Link>
+            <Link
+              href="/inkmotion/account-deletion"
+              className="px-4 py-2 rounded-xl border border-white/15 bg-white/5 text-white/80 font-medium hover:bg-white/10 transition"
+            >
+              InkMotion Account Deletion
+            </Link>
+          </div>
         </header>
 
         <div className="space-y-12 prose prose-invert prose-base max-w-none text-white/70 leading-relaxed">
