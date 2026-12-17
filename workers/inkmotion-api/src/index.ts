@@ -1015,6 +1015,73 @@ async function handleBillingSync(req: Request, env: Env): Promise<Response> {
   });
 }
 
+async function deleteSupabaseAuthUser(
+  env: Env,
+  userId: string
+): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const baseUrl = cleanBaseUrl(env.SUPABASE_URL);
+  const headers = new Headers();
+  headers.set("apikey", env.SUPABASE_SERVICE_ROLE_KEY);
+  if (!env.SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
+    headers.set("Authorization", `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`);
+  }
+  const res = await fetch(`${baseUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: "DELETE",
+    headers,
+  });
+  const text = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = text;
+  }
+  return { ok: res.ok, status: res.status, data: parsed };
+}
+
+async function handleAccountDelete(req: Request, env: Env): Promise<Response> {
+  const user = await verifySupabaseUser(req, env);
+  if (!user) return json({ error: "Unauthorized: invalid Supabase token" }, 401);
+
+  const uid = encodeURIComponent(user.id);
+
+  // Delete all per-user app data first (no FK cascade to auth.users in this schema).
+  const tablesToClean: Array<{ table: string; filter: string }> = [
+    { table: "ai_usage_logs", filter: `user_id=eq.${uid}` },
+    { table: "credit_ledger", filter: `user_id=eq.${uid}` },
+    { table: "subscriptions", filter: `user_id=eq.${uid}` },
+    { table: "user_wallets", filter: `user_id=eq.${uid}` },
+    { table: "user_profiles", filter: `id=eq.${uid}` },
+  ];
+  for (const item of tablesToClean) {
+    const del = await supabaseRest(env, `${item.table}?${item.filter}`, { method: "DELETE" });
+    if (!del.ok) {
+      return json({ error: `Failed to delete ${item.table}`, detail: del.data }, 500);
+    }
+  }
+
+  // Delete the Supabase Auth user (service-role admin endpoint).
+  const authDel = await deleteSupabaseAuthUser(env, user.id);
+  if (!authDel.ok && authDel.status !== 404) {
+    return json({ error: "Failed to delete auth user", detail: authDel.data }, 502);
+  }
+
+  // Best-effort: remove RevenueCat subscriber record when secret API key is configured.
+  const rcSecret = (env.REVENUECAT_SECRET_API_KEY || "").trim();
+  if (rcSecret) {
+    try {
+      await fetch(`https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(user.id)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${rcSecret}`, "Content-Type": "application/json" },
+      });
+    } catch {
+      // Ignore — InkMotion account data is already deleted.
+    }
+  }
+
+  return json({ ok: true, deleted: true, user_id: user.id });
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (req.method === "OPTIONS") {
@@ -1044,6 +1111,9 @@ export default {
     }
     if (req.method === "POST" && path === "/v1/webhooks/revenuecat") {
       return handleRevenueCatWebhook(req, env);
+    }
+    if (req.method === "POST" && path === "/v1/account/delete") {
+      return handleAccountDelete(req, env);
     }
 
     return json({ error: "Not found" }, 404);
